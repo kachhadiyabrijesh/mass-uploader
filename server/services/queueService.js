@@ -1,77 +1,111 @@
 const fs = require('fs-extra');
 const path = require('path');
 const AdmZip = require('adm-zip');
+const { v4: uuidv4 } = require('uuid');
+const imageProcessor = require('./imageProcessor');
 
-const jobs = {};
+class QueueService {
+    constructor() {
+        this.jobs = {};
+        this.UPLOAD_DIR = path.join(__dirname, '../storage/uploads');
+        this.TEMP_DIR = path.join(__dirname, '../storage/temp');
+    }
 
-exports.addJob = (data) => {
-    const jobId = Math.random().toString(36).substring(7);
-    jobs[jobId] = { id: jobId, status: 'pending', progress: 0, result: null, ...data };
+    async createJob(type, payload) {
+        const jobId = uuidv4();
+        this.jobs[jobId] = {
+            id: jobId,
+            type,
+            status: 'pending',
+            progress: 0,
+            payload,
+            result: null,
+            error: null,
+            createdAt: new Date()
+        };
+        this.processJob(jobId);
+        return jobId;
+    }
 
-    // Trigger processing
-    processJob(jobId);
+    async processJob(jobId) {
+        const job = this.jobs[jobId];
+        job.status = 'processing';
 
-    return jobId;
-};
-
-exports.getJob = (jobId) => {
-    return jobs[jobId];
-};
-
-async function processJob(jobId) {
-    const job = jobs[jobId];
-    job.status = 'processing';
-
-    try {
-        if (job.type === 'process_zip') {
-            await processZip(job);
-        } else if (job.type === 'create_zip') {
-            await createZip(job);
+        try {
+            if (job.type === 'process_session') {
+                await this.handleProcessSession(job);
+            }
+            job.status = 'completed';
+            job.progress = 100;
+        } catch (err) {
+            console.error(`Job ${jobId} failed:`, err);
+            job.status = 'failed';
+            job.error = err.message;
         }
-    } catch (err) {
-        console.error(`Job ${jobId} failed:`, err);
-        job.status = 'failed';
-        job.error = err.message;
+    }
+
+    async handleProcessSession(job) {
+        const { sessionId, zipPath, config } = job.payload;
+        // zipPath exists if it was a chunked ZIP upload.
+        // If multifile, files are in TEMP_DIR/sessionId.
+
+        const workDir = path.join(this.TEMP_DIR, sessionId);
+
+        // 1. Prepare Workspace
+        if (zipPath) {
+            // Extract ZIP
+            const zip = new AdmZip(zipPath);
+            zip.extractAllTo(workDir, true);
+            // Delete original zip to save space? Keep it for now.
+        }
+
+        // 2. Process Files Recursively
+        if (config) {
+            await this.processDirectory(workDir, config);
+        }
+
+        // 3. Create Final ZIP
+        const downloadName = `processed-${Date.now()}.zip`;
+        const downloadPath = path.join(this.UPLOAD_DIR, downloadName);
+
+        const outputZip = new AdmZip();
+        outputZip.addLocalFolder(workDir);
+        outputZip.writeZip(downloadPath);
+
+        // 4. Cleanup Temp
+        try {
+            await fs.remove(workDir);
+            if (zipPath) await fs.remove(zipPath);
+        } catch (e) { console.error("Cleanup failed", e); }
+
+        job.result = { downloadUrl: `/api/upload/download/${downloadName}` };
+    }
+
+    async processDirectory(dirPath, config) {
+        let items;
+        try { items = await fs.readdir(dirPath, { withFileTypes: true }); }
+        catch (e) { return; }
+
+        for (const item of items) {
+            const itemPath = path.join(dirPath, item.name);
+            if (item.isDirectory()) {
+                await this.processDirectory(itemPath, config);
+            } else if (item.isFile() && /\.(jpg|jpeg|png|webp)$/i.test(item.name)) {
+                const tempPath = itemPath + '.tmp';
+                try {
+                    await imageProcessor.process(itemPath, tempPath, config);
+                    await fs.move(tempPath, itemPath, { overwrite: true });
+                } catch (err) {
+                    console.error(`Failed to process ${item.name}`, err);
+                    if (await fs.pathExists(tempPath)) await fs.remove(tempPath);
+                }
+            }
+        }
+    }
+
+    getJob(jobId) {
+        return this.jobs[jobId];
     }
 }
 
-async function createZip(job) {
-    // job.filePath is the directory of files
-    const zip = new AdmZip();
-    zip.addLocalFolder(job.filePath);
-
-    const outputPath = path.join(__dirname, '../storage/uploads', `archive-${job.id}.zip`);
-    fs.ensureDirSync(path.dirname(outputPath));
-
-    zip.writeZip(outputPath);
-
-    // Cleanup source directory?
-    // await fs.remove(job.filePath); 
-
-    job.status = 'completed';
-    job.result = { path: outputPath };
-}
-
-async function processZip(job) {
-    const zip = new AdmZip(job.filePath);
-    const zipEntries = zip.getEntries();
-    const total = zipEntries.length;
-
-    // Simulate processing
-    let count = 0;
-
-    const extractionPath = job.filePath + '_extracted';
-    fs.ensureDirSync(extractionPath);
-
-    // We can extract all at once, but for "progress" we'll iterate
-    // Note: AdmZip synchronous is blocking, but for this demo it's fine.
-    // Ideally use 'yauzl' or 'unzipper' for streams.
-
-    zip.extractAllTo(extractionPath, true);
-
-    // Verify count/simulate progress
-    // Since extractAllTo is sync, we just jump to 100%
-    job.progress = 100;
-    job.status = 'completed';
-    job.result = { totalFiles: total, path: extractionPath };
-}
+module.exports = new QueueService();

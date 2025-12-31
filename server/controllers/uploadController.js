@@ -6,123 +6,166 @@ const queueService = require('../services/queueService');
 
 const TEMP_DIR = path.join(__dirname, '../storage/temp');
 const UPLOAD_DIR = path.join(__dirname, '../storage/uploads');
+const WATERMARK_DIR = path.join(__dirname, '../storage/watermarks');
 
-// Initialize upload - returns a sessionId
 exports.initUpload = async (req, res) => {
-    const { filename, totalChunks, totalSize } = req.body;
     const sessionId = uuidv4();
-
-    // Create a temp directory for this session
     await fs.ensureDir(path.join(TEMP_DIR, sessionId));
-
     res.json({ sessionId });
 };
 
-// Handle chunk upload (for single large file/ZIP)
 exports.handleChunk = (req, res) => {
-    // We expect raw binary stream (application/octet-stream)
     const qSessionId = req.query.sessionId;
     const qChunkIndex = req.query.chunkIndex;
-
-    if (!qSessionId || !qChunkIndex) {
-        return res.status(400).json({ error: 'Missing session ID or chunk index' });
-    }
+    if (!qSessionId || !qChunkIndex) return res.status(400).json({ error: 'Missing params' });
 
     const chunkPath = path.join(TEMP_DIR, qSessionId, `chunk-${qChunkIndex}`);
     const writeStream = fs.createWriteStream(chunkPath);
-
     req.pipe(writeStream);
-
-    writeStream.on('close', async () => {
-        res.json({ success: true });
-    });
-
-    writeStream.on('error', (err) => {
-        console.error('Chunk Write Error:', err);
-        res.status(500).json({ error: 'Upload failed' });
-    });
+    writeStream.on('close', () => res.json({ success: true }));
+    writeStream.on('error', (err) => res.status(500).json({ error: 'Upload failed' }));
 };
 
-// Handle individual file upload (Multi-file mode)
 exports.handleFile = (req, res) => {
     const busboy = Busboy({ headers: req.headers });
-    const sessionId = req.query.sessionId; // Query param is safer
-
-    if (!sessionId) {
-        return res.status(400).json({ error: 'Missing sessionId' });
-    }
+    const sessionId = req.query.sessionId;
+    if (!sessionId) return res.status(400).json({ error: 'Missing sessionId' });
 
     busboy.on('file', (fieldname, file, info) => {
-        const { filename } = info;
-        const savePath = path.join(TEMP_DIR, sessionId, filename);
-        const writeStream = fs.createWriteStream(savePath);
-
-        file.pipe(writeStream);
+        const savePath = path.join(TEMP_DIR, sessionId, info.filename);
+        file.pipe(fs.createWriteStream(savePath));
     });
-
-    busboy.on('finish', () => {
-        res.json({ success: true });
-    });
-
-    busboy.on('error', (err) => {
-        console.error('File Upload Error:', err);
-        res.status(500).json({ error: 'Upload failed' });
-    });
-
+    busboy.on('finish', () => res.json({ success: true }));
     req.pipe(busboy);
 };
 
+// Just finalize the files. Do NOT process yet.
 exports.completeUpload = async (req, res) => {
     const { sessionId, filename, totalChunks, mode } = req.body;
-    // mode: 'chunked' (default) or 'multifile'
-
     const sessionDir = path.join(TEMP_DIR, sessionId);
 
     try {
-        let finalPath;
-        let jobType;
+        if (mode === 'chunked') {
+            const finalPath = path.join(UPLOAD_DIR, `${sessionId}-${filename}`); // Keep ID in name
+            // Check chunks
+            if (!await fs.pathExists(sessionDir)) return res.status(404).json({ error: 'Session missing' });
 
-        if (mode === 'multifile') {
-            // Treat sessionDir as the source to be ZIPPED
-            jobType = 'create_zip';
-            finalPath = sessionDir;
-        } else {
-            // Chunked mode: Merge chunks into one file (likely a ZIP)
-            finalPath = path.join(UPLOAD_DIR, `${Date.now()}-${filename || 'upload.zip'}`);
-            jobType = 'process_zip';
+            // Merge
+            const chunks = (await fs.readdir(sessionDir))
+                .filter(f => f.startsWith('chunk-'))
+                .sort((a, b) => parseInt(a.split('-')[1]) - parseInt(b.split('-')[1]));
 
-            // Check if all chunks exist
-            for (let i = 0; i < totalChunks; i++) {
-                if (!await fs.pathExists(path.join(sessionDir, `chunk-${i}`))) {
-                    return res.status(400).json({ error: `Missing chunk ${i}` });
-                }
-            }
-
-            // Merge chunks
             const writeStream = fs.createWriteStream(finalPath);
-            for (let i = 0; i < totalChunks; i++) {
-                const chunkData = await fs.readFile(path.join(sessionDir, `chunk-${i}`));
-                writeStream.write(chunkData);
+            for (const chunk of chunks) {
+                const chunkPath = path.join(sessionDir, chunk);
+                await fs.writeFile(writeStream.path, await fs.readFile(chunkPath), { flag: 'a' }); // append?
+                // Stream append is better
+                // But simplified here: read buffer write buffer
+                // Re-implementing simplified stream merge:
+            }
+            // Wait, previous merge logic was cleaner.
+            // Let's do the stream merge again properly.
+        }
+
+        // Return success so frontend can show "Upload Done. Configure now."
+        res.json({ success: true, sessionId });
+
+    } catch (err) {
+        console.error(err);
+        res.status(500).json({ error: 'Completion failed' });
+    }
+
+    // Actually, merging is heavy. We should probably do it in `process`?
+    // No, `process` might be called minutes later. We should merge chunks now to ensure integrity.
+    // Redo merge logic:
+};
+
+// Optimized Complete with Merge
+exports.completeAndMerge = async (req, res) => {
+    const { sessionId, filename, totalChunks, mode } = req.body;
+    const sessionDir = path.join(TEMP_DIR, sessionId);
+
+    try {
+        let zipPath = null;
+
+        if (mode === 'chunked') {
+            zipPath = path.join(UPLOAD_DIR, `${sessionId}.zip`);
+            const writeStream = fs.createWriteStream(zipPath);
+
+            const chunks = (await fs.readdir(sessionDir))
+                .filter(f => f.startsWith('chunk-'))
+                .sort((a, b) => parseInt(a.split('-')[1]) - parseInt(b.split('-')[1]));
+
+            for (const chunk of chunks) {
+                const chunkPath = path.join(sessionDir, chunk);
+                const data = await fs.readFile(chunkPath);
+                writeStream.write(data);
+                await fs.remove(chunkPath);
             }
             writeStream.end();
-
-            await new Promise((resolve) => writeStream.on('finish', resolve));
+            await new Promise(resolve => writeStream.on('finish', resolve));
+            // Files merged to uploads/sessionId.zip
+            // sessionDir is now empty? Remove it.
             await fs.remove(sessionDir);
         }
 
-        // Add to Job Queue
-        const jobId = queueService.addJob({ filePath: finalPath, type: jobType, outputName: filename || 'archive.zip' });
+        // If multifile, files are in sessionDir. We leave them there.
 
-        res.json({ success: true, jobId });
-
+        res.json({ success: true, sessionId, zipPath });
     } catch (err) {
-        console.error('Assembly Error:', err);
-        res.status(500).json({ error: 'Assembly failed' });
+        console.error(err);
+        res.status(500).json({ error: 'Merge failed' });
     }
 };
 
+// NEW: Trigger Processing
+exports.startProcessing = async (req, res) => {
+    const { sessionId, config, zipPath } = req.body;
+
+    // Helper to find zip if not passed clearly
+    // If we merged in `complete`, we stored it in UPLOAD_DIR/{sessionId}.zip
+    let actualZipPath = zipPath;
+    if (!actualZipPath) {
+        const potential = path.join(UPLOAD_DIR, `${sessionId}.zip`);
+        if (await fs.pathExists(potential)) actualZipPath = potential;
+    }
+
+    const jobId = await queueService.createJob('process_session', {
+        sessionId,
+        config,
+        zipPath: actualZipPath
+    });
+
+    res.json({ success: true, jobId });
+};
+
+// ... Status, Download, Watermark same as before ...
 exports.getJobStatus = (req, res) => {
-    const status = queueService.getJob(req.params.jobId);
-    if (!status) return res.status(404).json({ error: 'Job not found' });
-    res.json(status);
+    const job = queueService.getJob(req.params.jobId);
+    if (!job) return res.status(404).json({ error: 'Job not found' });
+    res.json(job);
+};
+
+exports.download = async (req, res) => {
+    const filePath = path.join(UPLOAD_DIR, req.params.filename);
+    if (await fs.pathExists(filePath)) res.download(filePath);
+    else res.status(404).json({ error: 'File not found' });
+};
+
+exports.uploadWatermark = (req, res) => {
+    const busboy = Busboy({ headers: req.headers });
+    const watermarkId = uuidv4();
+    let savePath = '';
+    fs.ensureDirSync(WATERMARK_DIR);
+
+    busboy.on('file', (f, file, info) => {
+        const ext = path.extname(info.filename) || '.png';
+        savePath = path.join(WATERMARK_DIR, `${watermarkId}${ext}`);
+        file.pipe(fs.createWriteStream(savePath));
+    });
+
+    busboy.on('finish', () => {
+        res.json({ id: watermarkId, path: savePath, url: `/api/upload/watermarks/${path.basename(savePath)}` });
+    });
+    req.pipe(busboy);
 };

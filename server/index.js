@@ -13,6 +13,8 @@ app.use(express.json());
 
 // Routes
 app.use('/api/upload', uploadRoutes);
+// Static for watermarks (so frontend can show previews)
+app.use('/api/upload/watermarks', express.static(path.join(__dirname, 'storage/watermarks')));
 
 // Friendly Landing Page
 app.get('/', (req, res) => {
